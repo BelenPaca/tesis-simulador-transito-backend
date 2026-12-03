@@ -43,10 +43,10 @@ public class ChatController {
     @Value("classpath:/prompts/systemPrompt.st")
     Resource systemPrompt;
 
-    @Value("${app.aimodel:gemini-3.1-flash-lite}")
+    @Value("${app.aimodel:gemini-3.5-flash-lite}")
     private String configuredModel;
 
-    @Value("${app.fallback-models:gemini-3.5-flash-lite,gemini-3.6-flash}")
+    @Value("${app.fallback-models:gemini-3.6-flash,gemini-3.1-flash-lite}")
     private String fallbackModelsConfig;
 
     private final AtomicReference<String> lastActiveModel = new AtomicReference<>();
@@ -247,7 +247,7 @@ public class ChatController {
             }
         }
         if (models.isEmpty()) {
-            models.add("gemini-3.1-flash-lite");
+            models.add("gemini-3.5-flash-lite");
         }
         return new ArrayList<>(models);
     }
