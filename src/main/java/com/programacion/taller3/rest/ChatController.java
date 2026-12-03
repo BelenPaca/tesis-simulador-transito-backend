@@ -5,6 +5,7 @@ import com.programacion.taller3.services.ConversationService;
 import org.apache.camel.spi.RestConfiguration;
 import org.springframework.ai.chat.client.ChatClient;
 import org.springframework.ai.chat.client.advisor.SimpleLoggerAdvisor;
+import org.springframework.ai.chat.prompt.ChatOptions;
 import org.springframework.ai.document.Document;
 import org.springframework.ai.vectorstore.SearchRequest;
 import org.springframework.ai.vectorstore.VectorStore;
@@ -13,6 +14,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.io.Resource;
 import org.springframework.http.MediaType;
 import org.springframework.http.codec.ServerSentEvent;
+import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestHeader;
@@ -23,6 +25,9 @@ import java.nio.charset.StandardCharsets;
 import java.util.*;
 import java.util.Base64;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -30,11 +35,22 @@ import java.util.stream.Collectors;
 @RestController
 public class ChatController {
 
+    private static final long MODEL_COOLDOWN_MS = 5 * 60 * 1000L; // 5 minutos de enfriamiento si un modelo devuelve 503/429/404
+
     private final ChatClient chatClient;
     private final RestConfiguration configuration;
 
     @Value("classpath:/prompts/systemPrompt.st")
     Resource systemPrompt;
+
+    @Value("${app.aimodel:gemini-3.1-flash-lite}")
+    private String configuredModel;
+
+    @Value("${app.fallback-models:gemini-3.5-flash-lite,gemini-3.6-flash}")
+    private String fallbackModelsConfig;
+
+    private final AtomicReference<String> lastActiveModel = new AtomicReference<>();
+    private final ConcurrentHashMap<String, Long> modelCooldownUntil = new ConcurrentHashMap<>();
 
     @Autowired
     VectorStore vectorStore;
@@ -45,6 +61,21 @@ public class ChatController {
     public ChatController(ChatClient.Builder builder, RestConfiguration configuration) {
         this.chatClient = builder.defaultAdvisors(new SimpleLoggerAdvisor()).build();
         this.configuration = configuration;
+    }
+
+    @GetMapping(path = "/api/model-info", produces = MediaType.APPLICATION_JSON_VALUE)
+    public Map<String, Object> getModelInfo() {
+        List<String> chain = getOrderedModelChain();
+        String active = lastActiveModel.get();
+        if (active == null || active.isBlank()) {
+            active = !chain.isEmpty() ? chain.get(0) : configuredModel;
+        }
+        Map<String, Object> info = new LinkedHashMap<>();
+        info.put("configuredModel", configuredModel);
+        info.put("activeModel", active);
+        info.put("fallbackModels", getFullModelChain());
+        info.put("isFallbackActive", configuredModel != null && !active.equalsIgnoreCase(configuredModel));
+        return info;
     }
 
     @PostMapping(path = "/api/chat", consumes = MediaType.APPLICATION_JSON_VALUE, produces = MediaType.TEXT_EVENT_STREAM_VALUE)
@@ -123,8 +154,9 @@ public class ChatController {
         }
 
         StringBuilder fullResponse = new StringBuilder();
+        List<String> candidateModels = getOrderedModelChain();
 
-        Flux<ServerSentEvent<String>> tokens = chatClient.prompt().system(systemMessage).user(message).stream().content().doOnNext(fullResponse::append).map(chunk -> ServerSentEvent.<String>builder().event("token").data(Base64.getEncoder().encodeToString(chunk.getBytes(StandardCharsets.UTF_8))).build());
+        Flux<ServerSentEvent<String>> tokens = streamWithFallback(systemMessage, message, candidateModels, 0, fullResponse);
 
         // 6. Preparar bloque de fuentes legales reales [LEGAL_SOURCES]
         String sourcesJson;
@@ -184,7 +216,159 @@ public class ChatController {
             return Flux.just(ServerSentEvent.<String>builder().event("done").data("[DONE]").build());
         });
 
-        return tokens.concatWith(sourcesFlux).concatWith(done).onErrorResume(error -> Flux.just(ServerSentEvent.<String>builder().event("error").data(error.getMessage()).build()));
+        return tokens.concatWith(sourcesFlux).concatWith(done).onErrorResume(error -> {
+            String detailed = extractDetailedError(error);
+            String code = extractHttpStatusCode(detailed);
+            String modelUsed = lastActiveModel.get() != null ? lastActiveModel.get() : configuredModel;
+            String errorPayload;
+            try {
+                Map<String, String> errMap = new LinkedHashMap<>();
+                errMap.put("code", code);
+                errMap.put("model", modelUsed != null ? modelUsed : "");
+                errMap.put("message", detailed);
+                errorPayload = new com.fasterxml.jackson.databind.ObjectMapper().writeValueAsString(errMap);
+            } catch (Exception ex) {
+                errorPayload = detailed;
+            }
+            return Flux.just(ServerSentEvent.<String>builder().event("error").data(errorPayload).build());
+        });
+    }
+
+    private List<String> getFullModelChain() {
+        LinkedHashSet<String> models = new LinkedHashSet<>();
+        if (configuredModel != null && !configuredModel.isBlank()) {
+            models.add(configuredModel.trim());
+        }
+        if (fallbackModelsConfig != null && !fallbackModelsConfig.isBlank()) {
+            for (String m : fallbackModelsConfig.split(",")) {
+                if (m != null && !m.isBlank()) {
+                    models.add(m.trim());
+                }
+            }
+        }
+        if (models.isEmpty()) {
+            models.add("gemini-3.1-flash-lite");
+        }
+        return new ArrayList<>(models);
+    }
+
+    private List<String> getOrderedModelChain() {
+        List<String> full = getFullModelChain();
+        long now = System.currentTimeMillis();
+        List<String> healthy = new ArrayList<>();
+        List<String> cooling = new ArrayList<>();
+        for (String m : full) {
+            Long until = modelCooldownUntil.get(m);
+            if (until != null && until > now) {
+                cooling.add(m);
+            } else {
+                modelCooldownUntil.remove(m);
+                healthy.add(m);
+            }
+        }
+        List<String> ordered = new ArrayList<>(healthy);
+        ordered.addAll(cooling);
+        return ordered;
+    }
+
+    private Flux<ServerSentEvent<String>> streamWithFallback(
+            String systemMessage,
+            String userMessage,
+            List<String> models,
+            int index,
+            StringBuilder fullResponse) {
+        String candidateModel = models.get(index);
+        AtomicBoolean emittedAnyToken = new AtomicBoolean(false);
+
+        Flux<ServerSentEvent<String>> attempt = Flux.defer(() ->
+                chatClient.prompt()
+                        .system(systemMessage)
+                        .user(userMessage)
+                        .options(ChatOptions.builder().model(candidateModel))
+                        .stream()
+                        .content()
+        ).concatMap(chunk -> {
+            fullResponse.append(chunk);
+            ServerSentEvent<String> tokenEvent = ServerSentEvent.<String>builder()
+                    .event("token")
+                    .data(Base64.getEncoder().encodeToString(chunk.getBytes(StandardCharsets.UTF_8)))
+                    .build();
+            if (emittedAnyToken.compareAndSet(false, true)) {
+                lastActiveModel.set(candidateModel);
+                modelCooldownUntil.remove(candidateModel);
+                ServerSentEvent<String> modelEvent = ServerSentEvent.<String>builder()
+                        .event("model")
+                        .data(candidateModel)
+                        .build();
+                return Flux.just(modelEvent, tokenEvent);
+            }
+            return Flux.just(tokenEvent);
+        });
+
+        return attempt.onErrorResume(error -> {
+            String detailed = extractDetailedError(error);
+            if (!emittedAnyToken.get() && isRetryableModelError(detailed)) {
+                modelCooldownUntil.put(candidateModel, System.currentTimeMillis() + MODEL_COOLDOWN_MS);
+                if (index + 1 < models.size()) {
+                    String nextModel = models.get(index + 1);
+                    System.err.println("Modelo [" + candidateModel + "] no disponible (" + detailed + "). Cambiando automáticamente a [" + nextModel + "]...");
+                    return streamWithFallback(systemMessage, userMessage, models, index + 1, fullResponse);
+                }
+            }
+            return Flux.error(error);
+        });
+    }
+
+    private boolean isRetryableModelError(String detailedError) {
+        if (detailedError == null) return false;
+        String lower = detailedError.toLowerCase();
+        return lower.contains("503")
+                || lower.contains("429")
+                || lower.contains("404")
+                || lower.contains("500")
+                || lower.contains("502")
+                || lower.contains("504")
+                || lower.contains("high demand")
+                || lower.contains("overloaded")
+                || lower.contains("unavailable")
+                || lower.contains("resource_exhausted")
+                || lower.contains("quota")
+                || lower.contains("not found");
+    }
+
+    private String extractDetailedError(Throwable error) {
+        if (error == null) return "Error desconocido";
+        StringBuilder sb = new StringBuilder();
+        Throwable curr = error;
+        int depth = 0;
+        while (curr != null && depth < 10) {
+            String msg = curr.getMessage();
+            if (msg != null && !msg.isBlank()) {
+                if (sb.indexOf(msg) == -1) {
+                    if (!sb.isEmpty()) sb.append(" | ");
+                    sb.append(msg.trim());
+                }
+            }
+            curr = curr.getCause();
+            depth++;
+        }
+        String combined = sb.toString();
+        return combined.isBlank() ? error.getClass().getSimpleName() : combined;
+    }
+
+    private String extractHttpStatusCode(String detailedError) {
+        if (detailedError == null || detailedError.isBlank()) return "UNKNOWN";
+        Matcher m = Pattern.compile("\\b(400|401|403|404|408|429|500|502|503|504)\\b").matcher(detailedError);
+        if (m.find()) {
+            return m.group(1);
+        }
+        String lower = detailedError.toLowerCase();
+        if (lower.contains("high demand") || lower.contains("overloaded") || lower.contains("unavailable")) return "503";
+        if (lower.contains("quota") || lower.contains("resource_exhausted") || lower.contains("rate limit")) return "429";
+        if (lower.contains("not found")) return "404";
+        if (lower.contains("api key") || lower.contains("unauthorized") || lower.contains("permission")) return "403";
+        if (lower.contains("timeout") || lower.contains("timed out")) return "504";
+        return "UNKNOWN";
     }
 
     /**

@@ -4,6 +4,7 @@ server:
 app:
   key: ${APP_KEY}
   aimodel: ${AI_MODEL:gemini-3.1-flash-lite}
+  fallback-models: ${AI_FALLBACK_MODELS:gemini-3.5-flash-lite,gemini-3.6-flash}
   frontend-url: ${FRONTEND_URL:http://localhost:5174}
 
 spring:
